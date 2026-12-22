@@ -118,7 +118,10 @@ describe("UnifiedForwarderAccount contract tests", function () {
     const UnifiedForwarderAccount = await ethers.getContractFactory("UnifiedForwarderAccount");
     const startNonce = await deployer.getNonce();
     const dummyTarget = ethers.getCreateAddress({ from: deployer.address, nonce: startNonce + 1 });
-    const account = await UnifiedForwarderAccount.deploy(getAddress(am), dummyTarget, [getAddress(signer1), getAddress(signer2)]);
+    const account = await UnifiedForwarderAccount.deploy(getAddress(am), dummyTarget, [
+      getAddress(signer1),
+      getAddress(signer2),
+    ]);
     const deployTx = account.deploymentTransaction();
     await expect(deployTx).to.emit(account, "AuthorizedSignerSet").withArgs(getAddress(signer1), true);
     await expect(deployTx).to.emit(account, "AuthorizedSignerSet").withArgs(getAddress(signer2), true);
@@ -414,7 +417,7 @@ describe("UnifiedForwarderAccount contract tests", function () {
       .withArgs(0, 3, 1);
   });
 
-  it("Caps execution gas per op so a heavy op can't starve the bundle", async () => {
+  it("Reverts the bundle when an op exhausts its signed execution gas", async () => {
     const { account, usdc, signer1, signer2, anon, beneficiary, ethers, chainId } = await loadFixtureLocal(setup);
 
     const cold = ethers.Wallet.createRandom().address; // fresh recipient → cold SSTORE on transfer
@@ -433,22 +436,20 @@ describe("UnifiedForwarderAccount contract tests", function () {
     );
     const op2 = await makeOp(ethers, account, signer2, { target: usdc, value: 0, data: d2, nonce: 2 }, chainId);
 
-    const tx = await account.handleOps([op0.packed, op1.packed, op2.packed], getAddress(beneficiary));
+    const balancesBefore = await Promise.all(
+      [signer1, signer2, anon].map((account) => usdc.balanceOf(account.address))
+    );
 
-    await expect(tx)
-      .to.emit(account, "UserOperationEvent")
-      .withArgs(op0.hash, getAddress(account), ZeroAddress, 0, true, anyValue, anyValue);
-    await expect(tx)
-      .to.emit(account, "UserOperationEvent")
-      .withArgs(op1.hash, getAddress(account), ZeroAddress, 1, false, anyValue, anyValue);
-    await expect(tx)
-      .to.emit(account, "UserOperationEvent")
-      .withArgs(op2.hash, getAddress(account), ZeroAddress, 2, true, anyValue, anyValue);
-    // out-of-gas leaves empty returndata, so no revert-reason event is emitted (matches EntryPoint)
-    await expect(tx).to.not.emit(account, "UserOperationRevertReason");
+    await expect(
+      account.handleOps([op0.packed, op1.packed, op2.packed], getAddress(beneficiary), { gasLimit: 2_000_000n })
+    )
+      .to.be.revertedWithCustomError(account, "UserOpOutOfGas")
+      .withArgs(op1.hash);
 
-    await expect(tx).to.changeTokenBalances(ethers, usdc, [signer1, signer2, anon], [_A(-10), _A(-5), _A(15)]);
-    expect(await account.getNonce(0)).to.equal(3);
+    expect(await Promise.all([signer1, signer2, anon].map((account) => usdc.balanceOf(account.address)))).to.deep.equal(
+      balancesBefore
+    );
+    expect(await account.getNonce(0)).to.equal(0);
   });
 
   it("Tracks nonce sequences per key independently", async () => {
