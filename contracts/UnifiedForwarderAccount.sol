@@ -47,6 +47,7 @@ contract UnifiedForwarderAccount is AccessManaged {
   error InvalidNonce(uint192 key, uint64 expected, uint64 actual);
   error UnsupportedSelector(bytes4 selector);
   error InvalidSender(address sender);
+  error UserOpOutOfGas(bytes32 userOpHash);
   error ZeroAddress();
 
   constructor(address authority, address erc2771Target_, address[] memory signers) AccessManaged(authority) {
@@ -116,6 +117,10 @@ contract UnifiedForwarderAccount is AccessManaged {
   ///      report it via the canonical events and move on. The call is bounded by the op's signed
   ///      `callGasLimit` so a looping/heavy op can't starve the rest of the bundle.
   ///
+  ///      Inner-call OOG is different: it means the transaction is underfunded or the op exceeds
+  ///      its signed budget, so the whole bundle reverts atomically, rolling back all nonce
+  ///      increments and state changes.
+  ///
   ///      This isolation only covers reverts INSIDE the forwarded call. `_validate` checks just the
   ///      signer word, so an op with a valid signature but malformed callData (a bogus tuple that
   ///      makes `_decode` below revert) reverts the whole bundle. Producers are trusted to build
@@ -127,8 +132,16 @@ contract UnifiedForwarderAccount is AccessManaged {
     // low 128 bits of accountGasLimits = callGasLimit (EntryPoint packing)
     uint256 callGasLimit = uint128(uint256(op.accountGasLimits));
 
+    uint256 gasBefore = gasleft();
     // solhint-disable-next-line avoid-low-level-calls
     (bool success, bytes memory ret) = target.call{gas: callGasLimit, value: value}(payload);
+    if (!success && ret.length == 0) {
+      unchecked {
+        uint256 availableCap = (gasBefore * 63) / 64;
+        uint256 maxForwarded = callGasLimit < availableCap ? callGasLimit : availableCap;
+        if (gasBefore - gasleft() >= maxForwarded) revert UserOpOutOfGas(userOpHash);
+      }
+    }
     if (!success && ret.length > 0) emit IEntryPoint.UserOperationRevertReason(userOpHash, op.sender, op.nonce, ret);
     // paymaster is address(0) (none) and actualGasCost/actualGasUsed are 0: this self-bundled account
     // does no on-chain gas accounting or reimbursement (the caller pays the tx directly).

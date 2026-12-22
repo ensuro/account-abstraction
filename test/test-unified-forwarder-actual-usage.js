@@ -203,4 +203,125 @@ describe("UnifiedForwarderAccount actual usage", function () {
     expect(events.every((event) => event.args.success)).to.equal(true);
     expect(await workload.count()).to.equal(4);
   });
+
+  it("reverts a low-gas front-run without burning the nonce or applying state", async () => {
+    const { account, workload, signer1, anon, beneficiary, ethers, chainId } = await loadFixtureLocal(setup);
+
+    let seq = 0;
+    const items = Array.from(
+      { length: ITEMS_PER_OP },
+      () => "0x" + (seq++).toString(16).padStart(64, "0") + "cd".repeat(BLOB_BYTES - 32)
+    );
+    const op = await buildOp(ethers, account, workload, signer1, undefined, 1n << 64n, items, chainId);
+    const hash = await account.getUserOpHash(op.packedArray);
+
+    await expect(account.connect(anon).handleOps([op.packedArray], getAddress(beneficiary), { gasLimit: 500_000n }))
+      .to.be.revertedWithCustomError(account, "UserOpOutOfGas")
+      .withArgs(hash);
+    expect(await account.getNonce(1)).to.equal(1n << 64n);
+    expect(await workload.count()).to.equal(0);
+
+    const tx = await account.handleOps([op.packedArray], getAddress(beneficiary), { gasLimit: 4_000_000n });
+    const receipt = await tx.wait();
+    const events = receipt.logs
+      .filter((log) => getAddress(log.address) === getAddress(account))
+      .map((log) => account.interface.parseLog(log))
+      .filter((parsed) => parsed?.name === "UserOperationEvent");
+    expect(events.length).to.equal(1);
+    expect(events[0].args.success).to.equal(true);
+    expect(await workload.count()).to.equal(ITEMS_PER_OP);
+    expect(await account.getNonce(1)).to.equal((1n << 64n) | 1n);
+  });
+
+  it("reverts the whole bundle on later-op OOG, rolling back prefix state and nonces", async () => {
+    const { account, workload, signer1, beneficiary, ethers, chainId } = await loadFixtureLocal(setup);
+
+    let seq = 0;
+    const ops = [];
+    for (let i = 0; i < 3; i++) {
+      const items = Array.from(
+        { length: ITEMS_PER_OP },
+        () => "0x" + (seq++).toString(16).padStart(64, "0") + "cd".repeat(BLOB_BYTES - 32)
+      );
+      ops.push(await buildOp(ethers, account, workload, signer1, undefined, BigInt(i + 1) << 64n, items, chainId));
+    }
+    const hashes = await Promise.all(ops.map((op) => account.getUserOpHash(op.packedArray)));
+    const packedOps = ops.map((op) => op.packedArray);
+
+    await expect(account.handleOps(packedOps, getAddress(beneficiary), { gasLimit: 7_000_000n }))
+      .to.be.revertedWithCustomError(account, "UserOpOutOfGas")
+      .withArgs(hashes[2]);
+    expect(await workload.count()).to.equal(0);
+    for (let i = 0; i < 3; i++) {
+      expect(await account.getNonce(i + 1)).to.equal(BigInt(i + 1) << 64n);
+    }
+
+    const retry = await account.handleOps(packedOps, getAddress(beneficiary), { gasLimit: 10_000_000n });
+    const receipt = await retry.wait();
+    const events = receipt.logs
+      .filter((log) => getAddress(log.address) === getAddress(account))
+      .map((log) => account.interface.parseLog(log))
+      .filter((parsed) => parsed?.name === "UserOperationEvent");
+    expect(events.length).to.equal(3);
+    expect(events.every((event) => event.args.success)).to.equal(true);
+    expect(await workload.count()).to.equal(3 * ITEMS_PER_OP);
+    for (let i = 0; i < 3; i++) {
+      expect(await account.getNonce(i + 1)).to.equal((BigInt(i + 1) << 64n) | 1n);
+    }
+  });
+
+  it("atomically rolls back at every underfunded gas boundary", async () => {
+    const { account, workload, signer1, beneficiary, ethers, chainId } = await loadFixtureLocal(setup);
+
+    let seq = 0;
+    const packedOps = [];
+    for (let i = 0; i < 3; i++) {
+      const items = Array.from(
+        { length: ITEMS_PER_OP },
+        () => "0x" + (seq++).toString(16).padStart(64, "0") + "cd".repeat(BLOB_BYTES - 32)
+      );
+      const { packedArray } = await buildOp(
+        ethers,
+        account,
+        workload,
+        signer1,
+        undefined,
+        BigInt(i + 1) << 64n,
+        items,
+        chainId
+      );
+      packedOps.push(packedArray);
+    }
+
+    let succeeded = false;
+    for (const gasLimit of [
+      500_000n,
+      1_000_000n,
+      2_000_000n,
+      4_000_000n,
+      6_000_000n,
+      7_000_000n,
+      8_000_000n,
+      9_000_000n,
+      10_000_000n,
+    ]) {
+      try {
+        const tx = await account.handleOps(packedOps, getAddress(beneficiary), { gasLimit });
+        const receipt = await tx.wait();
+        expect(receipt.status).to.equal(1);
+        expect(await workload.count()).to.equal(3 * ITEMS_PER_OP);
+        for (let i = 0; i < 3; i++) {
+          expect(await account.getNonce(i + 1)).to.equal((BigInt(i + 1) << 64n) | 1n);
+        }
+        succeeded = true;
+        break;
+      } catch {
+        expect(await workload.count()).to.equal(0);
+        for (let i = 0; i < 3; i++) {
+          expect(await account.getNonce(i + 1)).to.equal(BigInt(i + 1) << 64n);
+        }
+      }
+    }
+    expect(succeeded).to.equal(true);
+  });
 });
